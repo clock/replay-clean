@@ -83,7 +83,9 @@ byId('load').onchange = async e => {
       const [x,y,a,b] = r.rect;
       if (r.rect.length!==4 || !r.rect.every(Number.isInteger) || x<0 || y<0 || a<=0 || b<=0 || x+a>w || y+b>h) throw Error('Invalid rectangle.');
       const s = canvas.width / w, left = Math.floor(x*s), top = Math.floor(y*s);
-      return {label:String(r.label || 'Overlay'),rect:[left,top,Math.ceil((x+a)*s)-left,Math.ceil((y+b)*s)-top]};
+      const scaled = {label:String(r.label || 'Overlay'),rect:[left,top,Math.ceil((x+a)*s)-left,Math.ceil((y+b)*s)-top]};
+      if (typeof r.matte === 'string') scaled.matte = r.matte;
+      return scaled;
     });
     update(); statusLine.textContent = 'Mask loaded. Check the boxes against your capture before saving.';
   } catch (err) { statusLine.textContent = err.message; }

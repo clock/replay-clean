@@ -175,7 +175,7 @@ def _encode_args(source, temp, video, rate, offset):
 
 def clean(
     source: Path, output: Path, mask: np.ndarray, *,
-    plate: Path | None = None, model: Path | None = None,
+    plate: Path | None = None, model: Path | None = None, matte=None,
 ) -> None:
     """Export a new MP4. Nonzero mask pixels are repaired or copied from an aligned plate."""
     if model is not None and plate is not None:
@@ -205,12 +205,13 @@ def clean(
         if plate_rate != rate or plate_count != count:
             raise ValueError("The clean plate must have the same frame rate and frame count as the source.")
 
+    residual = matte.mask if matte is not None and plate is None else mask
     repair = None
-    if model is not None:
+    if model is not None and residual.any():
         from .lama import LamaRepair
-        repair = LamaRepair(mask, model)
-    elif plate is None:
-        repair = TemporalRepair(mask)
+        repair = LamaRepair(residual, model)
+    elif plate is None and residual.any():
+        repair = TemporalRepair(residual)
 
     # A sibling temp file keeps writes local and publication atomic. link() also
     # prevents a concurrent export to the same destination from being overwritten.
@@ -223,14 +224,24 @@ def clean(
             frames = decoder(source)
             plates = decoder(plate) if plate is not None else None
             encoder = stack.enter_context(_pipe(_encode_args(source, temp, video, rate, start - origin), stdin=subprocess.PIPE))
-            for _ in range(count):
-                frame = _read_frame(frames, (height, width, 3))
-                if plates is None:
-                    result = repair.apply(frame)
-                else:
-                    clean_frame = _read_frame(plates, frame.shape)
+            shape = (height, width, 3)
+            source_frames = (_read_frame(frames, shape) for _ in range(count))
+            if plates is not None:
+                def composite(frame):
                     result = frame.copy()
-                    np.copyto(result, clean_frame, where=selected[:, :, None])
+                    np.copyto(result, _read_frame(plates, shape), where=selected[:, :, None])
+                    return result
+
+                output_frames = map(composite, source_frames)
+            else:
+                prepared = map(matte.preprocess, source_frames) if matte is not None else source_frames
+                if repair is None:
+                    output_frames = prepared
+                elif model is None:
+                    output_frames = repair.sequence(prepared)
+                else:
+                    output_frames = map(repair.apply, prepared)
+            for result in output_frames:
                 encoder.stdin.write(np.ascontiguousarray(result).data)
             if frames.read(1) or (plates is not None and plates.read(1)):
                 raise RuntimeError("Decoded frame count differs from the container's timestamps.")

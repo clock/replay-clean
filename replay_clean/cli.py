@@ -57,6 +57,8 @@ def main(argv=None):
         if name == "preview":
             sub.add_argument("--at", type=float, default=0, metavar="SECONDS")
         else:
+            sub.add_argument("--plain-mask", action="store_true",
+                             help="Treat all regions as opaque when the overlay style differs from the preset")
             repair = sub.add_mutually_exclusive_group()
             repair.add_argument("--model", type=Path, help="Local LaMa ONNX weights for neural inpainting")
             repair.add_argument("--plate", type=Path, help="Frame-aligned capture with viewer UI hidden")
@@ -71,9 +73,14 @@ def main(argv=None):
             print(page.as_uri())
             webbrowser.open(page.as_uri())
             return 0
-        mask = region_mask(args.mask, engine.probe_size(args.source))
+        size = engine.probe_size(args.source)
+        mask = region_mask(args.mask, size)
         if args.command == "clean":
-            engine.clean(args.source, args.output, mask, plate=args.plate, model=args.model)
+            matte = None
+            if args.plate is None and not args.plain_mask:
+                from .matte import OverlayMatte
+                matte = OverlayMatte.from_preset(args.mask, size, mask)
+            engine.clean(args.source, args.output, mask, plate=args.plate, model=args.model, matte=matte)
         else:
             if args.output.suffix.lower() != ".png":
                 raise ValueError("Preview output must end in .png")

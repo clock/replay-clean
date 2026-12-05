@@ -1,10 +1,9 @@
 {
   "reference_size": [1920, 1080],
   "regions": [
-    {"label": "Show Replay UI key and diamond", "rect": [1604, 837, 82, 83]},
-    {"label": "Show Replay UI text", "rect": [1696, 862, 157, 28]},
-    {"label": "Observed player portrait", "rect": [27, 790, 89, 90]},
-    {"label": "Observed player name (RADEX)", "rect": [116, 818, 81, 33]},
-    {"label": "Empty Team chat input", "rect": [22, 1025, 452, 39]}
+    {"label": "Show Replay UI key, text and translucent panel", "rect": [1604, 830, 274, 94], "matte": "lotus-prompt"},
+    {"label": "Observed player portrait", "rect": [28, 792, 87, 86]},
+    {"label": "Observed player name (RADEX)", "rect": [117, 823, 80, 23]},
+    {"label": "Empty Team chat input", "rect": [22, 1025, 452, 39], "matte": "lotus-chat"}
   ]
 }

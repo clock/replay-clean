@@ -34,3 +34,51 @@ class MotionTest(unittest.TestCase):
                 spatial_errors.append(np.abs(target - spatial[selected]).mean())
 
         self.assertLess(np.mean(motion_errors), 0.5 * np.mean(spatial_errors))
+
+    def test_lookahead_recovers_start_and_end_of_pan(self):
+        rng = np.random.default_rng(19)
+        noise = rng.integers(0, 256, (72, 240, 3), dtype=np.uint8)
+        texture = cv2.GaussianBlur(noise, (3, 3), 0.8)
+        mask = np.zeros((72, 140), np.uint8)
+        mask[26:48, 60:80] = 255
+        truth = [texture[:, i*3:i*3+140] for i in range(24)]
+        recordings = [frame.copy() for frame in truth]
+        for frame in recordings:
+            frame[mask != 0] = (12, 220, 180)
+        result = list(TemporalRepair(mask).sequence(iter(recordings)))
+        self.assertEqual(len(result), len(truth))
+        for i in (0, len(truth)-1):
+            np.testing.assert_array_equal(result[i][mask == 0], truth[i][mask == 0])
+            error = np.abs(result[i][mask != 0].astype(float) - truth[i][mask != 0]).mean()
+            baseline = cv2.inpaint(recordings[i], mask, 3, cv2.INPAINT_TELEA)
+            spatial = np.abs(baseline[mask != 0].astype(float) - truth[i][mask != 0]).mean()
+            self.assertLess(error, spatial * .4)
+
+    def test_cut_with_same_texture_and_changed_color(self):
+        rng = np.random.default_rng(23)
+        texture = rng.integers(0, 110, (80, 200), dtype=np.uint8)
+        mask = np.zeros((80, 120), np.uint8)
+        mask[30:45, 54:66] = 255
+        frames = []
+        for i in range(16):
+            gray = texture[:, 3*i:3*i+120]
+            frame = cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR)
+            frame[:, :, int(i >= 8)] += 110
+            frame[mask != 0] = (0, 0, 0)
+            frames.append(frame)
+        restored = list(TemporalRepair(mask).sequence(frames))
+        for i, frame in enumerate(restored):
+            good = int(i >= 8)
+            margin = frame[mask != 0, good].astype(float) - frame[mask != 0, 1-good]
+            self.assertGreater(margin.mean(), 95)
+
+    def test_occluded_floor_seam_in_a_stationary_frame(self):
+        mask = np.zeros((140, 220), np.uint8)
+        mask[45:100, 85:145] = 255
+        scene = np.full((140, 220, 3), 170, np.uint8)
+        cv2.line(scene, (0, 120), (219, 25), (24, 24, 24), 4, cv2.LINE_AA)
+        recording = scene.copy()
+        recording[mask != 0] = 230
+        fixed = TemporalRepair(mask).apply(recording)
+        error = np.abs(fixed[mask != 0].astype(float) - scene[mask != 0]).mean()
+        self.assertLess(error, 6)

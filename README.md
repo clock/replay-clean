@@ -22,13 +22,13 @@ replay-clean clean replay.mp4 cleaned.mp4 --mask replay-mask.json
 
 For the common collapsed English PC layout, try `--mask presets/lotus-prompt.json`. For the open playback bar, try `--mask presets/lotus-toolbar.json`.
 
-The pink areas in the preview are the pixels that will be replaced. Check the selection around weapon and ability icons before rendering. Each mask applies to the full clip. Trim sections into separate clips when the controls open, close or move. Presets scale to the same aspect ratio. Cropping, letterboxing, language and HUD scaling can change the positions.
+The pink areas show the regions the cleaner can modify. The Lotus presets correct the transparency of the empty English chat box, and the collapsed preset also corrects the replay prompt. This keeps lines and texture visible through the original panels. Use `--plain-mask` when the controls have a different style or the chat box contains messages. Check the selection around weapon and ability icons before rendering. Each mask applies to the full clip. Trim sections into separate clips when the controls open, close or move. Presets scale to the same aspect ratio. Cropping, letterboxing, language and HUD scaling can change the positions.
 
 ## Choose a repair method
 
-**Single recording.** The default mode tracks scenery around each region and borrows pixels from earlier frames when the camera movement reveals the background. It fills remaining holes using OpenCV inpainting. This works best on small prompts. A large open toolbar over a moving weapon can leave a visible smear.
+**Single recording.** The default mode tracks scenery around each opaque region and looks both before and after the current frame for an unobstructed view. Where motion reveals too little, it uses edge direction and spatial inpainting. This works best on small prompts. A large open toolbar over a moving weapon can leave a visible smear.
 
-**AI inpainting.** For an existing recording with a larger overlay, try LaMa. This mode uses a local neural network to synthesize missing texture. It runs on the CPU and can flicker when it makes different guesses on consecutive frames. Try it on a short trim first. The network works at 512 × 512 within a crop around the selected regions, so widely separated masks can lose fine detail. The download command fetches a pinned 208 MB ONNX model and verifies its SHA-256. [Model card and license](https://huggingface.co/Carve/LaMa-ONNX)
+**AI inpainting.** For an existing recording with a larger overlay, try LaMa. This mode uses a local neural network to synthesize missing texture. It runs on the CPU and can flicker when it makes different guesses on consecutive frames. Try it on a short trim first. Nearby controls share a local crop. Long bars use overlapping tiles so the weapon and floor retain more detail. Motion alignment stabilizes predictions where neighboring frames agree. The download command fetches a pinned 208 MB ONNX model and verifies its SHA-256. [Model card and license](https://huggingface.co/Carve/LaMa-ONNX)
 
 ```sh
 python -m pip install ".[ai]"

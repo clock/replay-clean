@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "replay-clean"
-version = "0.1.0"
+version = "0.2.0"
 description = "Remove replay-viewer overlays from recorded VALORANT clips"
 requires-python = ">=3.10"
 dependencies = ["numpy>=1.24", "opencv-python-headless>=4.8"]
@@ -20,4 +20,4 @@ replay-clean = "replay_clean.cli:main"
 packages = ["replay_clean"]
 
 [tool.setuptools.package-data]
-replay_clean = ["editor.html"]
+replay_clean = ["editor.html", "mattes.json"]
