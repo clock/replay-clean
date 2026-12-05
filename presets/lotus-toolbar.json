@@ -1,0 +1,9 @@
+{
+  "reference_size": [1920, 1080],
+  "regions": [
+    {"label": "Expanded replay timeline and controls", "rect": [409, 823, 1102, 90]},
+    {"label": "Observed player portrait", "rect": [27, 790, 89, 90]},
+    {"label": "Observed player name", "rect": [116, 818, 94, 33]},
+    {"label": "Empty Team chat input", "rect": [22, 1025, 452, 39]}
+  ]
+}

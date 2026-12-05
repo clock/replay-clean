@@ -1,0 +1,97 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Replay Clean · Mask editor</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#121518;color:#edf1f3;font:16px/1.5 "Inter",system-ui,sans-serif}main{max-width:1120px;margin:32px auto;padding:0 20px}header,.tools{display:flex;align-items:center;gap:12px;flex-wrap:wrap}header{justify-content:space-between}h1{font-size:1.65rem;letter-spacing:-.05em}p{color:#c0c9cd}button,.file{font:inherit;color:inherit;background:#232a30;padding:7px 14px;border:1px solid #526069;border-radius:5px;cursor:pointer}button:disabled{opacity:.45;cursor:default}.primary{background:#a6edd2;color:#0a2720;border-color:#a6edd2;font-weight:650}.file:focus-within{outline:2px solid white}.file input{width:1px;height:1px;overflow:hidden;position:absolute;opacity:0}.stage{position:relative;line-height:0;background:#080a0c;margin-top:16px}[hidden]{display:none!important}video{width:100%;height:auto}canvas{position:absolute;inset:0;width:100%;height:100%;touch-action:none;cursor:crosshair}input[type=range]{flex:1;min-width:100px;accent-color:#a6edd2}.tools{margin:14px 0}ol{padding-left:32px}li button{padding:2px 8px;margin:3px 8px;font-size:.8rem}output{font-variant-numeric:tabular-nums}
+</style>
+<main>
+<header><h1>Replay Clean <span style="font-weight:400">/ Mask editor</span></h1><label class="file">Open video<input id="file" type="file" accept="video/*,.mkv"></label></header>
+<p id="status" role="status">Open a local capture. Find a frame with replay controls visible, then drag a box around each control.</p>
+<div id="stage" class="stage" hidden><video id="video" muted playsinline></video><canvas id="canvas" aria-label="Drag to mark an overlay"></canvas></div>
+<div id="timeline" class="tools" hidden><label for="seek">Frame</label><input id="seek" type="range" min="0" max="1" step="0.001" value="0"><output id="time">0.00 s</output></div>
+<div class="tools"><label class="file">Load mask<input id="load" type="file" accept=".json"></label><button class="primary" id="save" disabled>Save mask</button></div>
+<ol id="regions" aria-label="Selected regions"></ol>
+</main>
+<script>
+'use strict';
+const byId = id => document.getElementById(id);
+const video = byId('video'), canvas = byId('canvas'), ctx = canvas.getContext('2d');
+const seek = byId('seek'), statusLine = byId('status');
+let regions = [], start = null, draft = null, objectURL;
+function draw() {
+  ctx.clearRect(0,0,canvas.width,canvas.height);
+  ctx.lineWidth = Math.max(1,canvas.width / 700);
+  ctx.strokeStyle = '#a6edd2'; ctx.fillStyle = 'rgba(50,235,159,.23)';
+  for (const box of [...regions.map(r => r.rect), ...(draft ? [draft] : [])]) {
+    ctx.fillRect(...box); ctx.strokeRect(...box);
+  }
+}
+function update() {
+  draw();
+  byId('save').disabled = !regions.length;
+  byId('regions').replaceChildren(...regions.map((r,i) => {
+    const row = document.createElement('li'), remove = document.createElement('button');
+    row.append(r.label + ' · ' + r.rect.join(', '));
+    remove.textContent = 'Remove'; remove.onclick = () => { regions.splice(i,1); update(); };
+    row.append(remove); return row;
+  }));
+}
+byId('file').onchange = e => {
+  const file = e.target.files[0]; if (!file) return;
+  if (objectURL) URL.revokeObjectURL(objectURL);
+  regions = []; draft = start = null; update();
+  byId('stage').hidden = true;
+  objectURL = URL.createObjectURL(file); video.src = objectURL;
+};
+video.onloadedmetadata = () => {
+  canvas.width = video.videoWidth; canvas.height = video.videoHeight;
+  byId('stage').hidden = false; byId('timeline').hidden = false;
+  seek.max = Number.isFinite(video.duration) ? video.duration : 0;
+  seek.value = 0; byId('time').value = '0.00 s';
+  statusLine.textContent = 'Drag around each replay overlay. These regions apply for the entire clip.';
+};
+video.onerror = () => statusLine.textContent = 'This browser could not decode the video. Try an H.264 MP4.';
+seek.oninput = () => { video.currentTime = Number(seek.value); byId('time').value = (+seek.value).toFixed(2) + ' s'; };
+function point(e) {
+  const b = canvas.getBoundingClientRect();
+  return [Math.round(Math.min(1, Math.max(0,(e.clientX-b.left)/b.width))*canvas.width),
+          Math.round(Math.min(1, Math.max(0,(e.clientY-b.top)/b.height))*canvas.height)];
+}
+function box(e) {
+  const [x,y] = point(e), [a,b] = start;
+  return [Math.min(a,x), Math.min(b,y), Math.abs(x-a), Math.abs(y-b)];
+}
+canvas.onpointerdown = e => { if (!e.isPrimary || e.button !== 0) return; start = point(e); canvas.setPointerCapture(e.pointerId); };
+canvas.onpointermove = e => { if (start && e.isPrimary) { draft = box(e); draw(); } };
+canvas.onpointerup = e => {
+  if (!start || !e.isPrimary) return;
+  const rect = box(e);
+  if (rect[2] && rect[3]) regions.push({label:'Overlay',rect});
+  draft = start = null; update();
+};
+canvas.onpointercancel = () => { draft = start = null; draw(); };
+byId('load').onchange = async e => {
+  const file = e.target.files[0]; e.target.value = ''; if (!file) return;
+  try {
+    if (byId('stage').hidden) throw Error('Open a video first.');
+    const data = JSON.parse(await file.text()), [w,h] = data.reference_size;
+    if (![w,h].every(n => Number.isInteger(n) && n>0) || w*canvas.height !== h*canvas.width)
+      throw Error('Mask and video aspect ratios must match.');
+    regions = data.regions.map(r => {
+      const [x,y,a,b] = r.rect;
+      if (r.rect.length!==4 || !r.rect.every(Number.isInteger) || x<0 || y<0 || a<=0 || b<=0 || x+a>w || y+b>h) throw Error('Invalid rectangle.');
+      const s = canvas.width / w, left = Math.floor(x*s), top = Math.floor(y*s);
+      return {label:String(r.label || 'Overlay'),rect:[left,top,Math.ceil((x+a)*s)-left,Math.ceil((y+b)*s)-top]};
+    });
+    update(); statusLine.textContent = 'Mask loaded. Check the boxes against your capture before saving.';
+  } catch (err) { statusLine.textContent = err.message; }
+};
+byId('save').onclick = () => {
+  const data = {reference_size:[canvas.width,canvas.height],regions};
+  const url = URL.createObjectURL(new Blob([JSON.stringify(data,null,2)],{type:'application/json'}));
+  const link = document.createElement('a'); link.href = url; link.download = 'replay-mask.json'; link.click();
+  setTimeout(() => URL.revokeObjectURL(url),1000);
+};
+</script>

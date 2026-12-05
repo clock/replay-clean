@@ -1,0 +1,7 @@
+{
+  "reference_size": [1280, 720],
+  "regions": [
+    {"label": "Expanded replay toolbar", "rect": [273, 548, 735, 61]},
+    {"label": "Observed player portrait and name", "rect": [15, 526, 91, 61]}
+  ]
+}
