@@ -3,6 +3,7 @@
 import os
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import numpy as np
 
@@ -25,6 +26,20 @@ class LamaTest(unittest.TestCase):
         # Also checks RGB channel ordering and the model's output scaling.
         error = np.abs(result[selected].astype(np.int16) - clean[selected]).mean()
         self.assertLess(error, 25)
+
+    def test_held_capture_reuses_the_repair_and_keeps_changes_elsewhere(self):
+        mask = np.zeros((200, 320), np.uint8)
+        mask[40:51, 35:60] = 255
+        frame = np.full((200, 320, 3), 80, np.uint8)
+        frame[mask > 0] = 245
+        repair = LamaRepair(mask, Path(os.environ["REPLAY_CLEAN_LAMA_MODEL"]))
+        original = repair.apply(frame)
+        held = frame.copy()
+        held[-5:, -5:] = 210
+        with patch.object(repair.session, "run", side_effect=AssertionError("Repeated inference")):
+            output = repair.apply(held)
+        np.testing.assert_array_equal(output[mask > 0], original[mask > 0])
+        np.testing.assert_array_equal(output[mask == 0], held[mask == 0])
 
 
 class PatchRepairTests(unittest.TestCase):

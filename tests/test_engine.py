@@ -6,6 +6,7 @@ import json
 import subprocess
 import tempfile
 import unittest
+from unittest import mock
 from fractions import Fraction
 from pathlib import Path
 
@@ -13,7 +14,7 @@ import cv2
 import numpy as np
 
 from replay_clean.cli import main
-from replay_clean.engine import clean
+from replay_clean.engine import clean, frame_at, probe_size
 
 
 WIDTH, HEIGHT = 160, 96
@@ -107,7 +108,14 @@ class EngineTests(unittest.TestCase):
 
         audio = decode_audio(output)
         original = decode_audio(self.source)
-        # AAC encoding and container trims can change the padding by a packet.
+        # MP4-compatible source audio is copied through without generational loss.
+        def packet_hashes(path):
+            return subprocess.check_output([
+                "ffprobe", "-v", "error", "-select_streams", "a:0", "-show_entries",
+                "packet=data_hash", "-show_data_hash", "sha256", "-of", "csv=p=0", str(path),
+            ]).splitlines()
+        self.assertEqual(packet_hashes(output), packet_hashes(self.source))
+        # Container edits can change the padding by a packet.
         self.assertLess(abs(len(audio) - len(original)), 2400)
         frequencies = np.fft.rfftfreq(len(audio), d=1 / 48000)
         peak = frequencies[np.argmax(np.abs(np.fft.rfft(audio)))]
@@ -151,16 +159,144 @@ class EngineTests(unittest.TestCase):
             starts = {t["codec_type"]: float(t["start_time"]) for t in streams(path)}
             self.assertAlmostEqual(starts["video"] - starts["audio"], 0.25, delta=0.025)
 
-    def test_irregular_timing_fails_without_silently_retiming_clip(self):
+    def test_irregular_timing_audio_and_plate_alignment(self):
         irregular = self.directory / "irregular.mkv"
-        subprocess.run([
-            "ffmpeg", "-v", "error", "-i", str(self.plate),
-            "-vf", "select='not(eq(n,5))'", "-fps_mode", "vfr", "-c:v", "ffv1", str(irregular),
-        ], check=True)
+        def omit_one_frame(destination, which):
+            subprocess.run([
+                "ffmpeg", "-v", "error", "-i", str(self.source),
+                "-vf", f"select='not(eq(n,{which}))'", "-fps_mode", "vfr", "-c:v", "ffv1",
+                "-c:a", "copy", str(destination),
+            ], check=True)
+
+        omit_one_frame(irregular, 5)
         output = self.directory / "irregular.mp4"
-        with self.assertRaisesRegex(ValueError, "frame rate"):
-            clean(irregular, output, self.mask)
-        self.assertFalse(output.exists())
+        clean(irregular, output, self.mask, plate=irregular)
+        def times(path):
+            data = subprocess.check_output([
+                "ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
+                "packet=pts_time", "-of", "csv=p=0", str(path),
+            ], text=True)
+            return sorted(Fraction(line) for line in data.splitlines() if line)
+
+        expected, actual = times(irregular), times(output)
+        self.assertEqual(len(expected), FRAME_COUNT - 1)
+        self.assertEqual([t - actual[0] for t in actual], [t - expected[0] for t in expected])
+        self.assertEqual(decode_audio(output).size // 4800, decode_audio(irregular).size // 4800)
+        self.assertLess(mean_error(decode_video(output)[5], decode_video(irregular)[5]), 6)
+        shifted = self.directory / "other-cadence.mkv"
+        omit_one_frame(shifted, 4)
+        failed = self.directory / "mismatched.mp4"
+        with self.assertRaisesRegex(ValueError, "timestamps"):
+            clean(irregular, failed, self.mask, plate=shifted)
+        self.assertFalse(failed.exists())
+
+    def test_odd_dimensions_and_long_final_hold(self):
+        import av
+
+        # VFR with deliberately irregular presentation and a terminal hold
+        # unrelated to the gap before it. Lossless input keeps colors verifiable.
+        source = self.directory / "final-hold.mp4"
+        output = self.directory / "odd-export.mp4"
+        pts = [0, 41, 160, 171, 244]
+        durations = [41, 119, 11, 73, 320]
+        with av.open(str(source), "w", options={"video_track_timescale": "1000"}) as container:
+            stream = container.add_stream("libx264", rate=24)
+            stream.width, stream.height = 127, 95
+            stream.pix_fmt = "yuv444p"
+            stream.time_base = stream.codec_context.time_base = Fraction(1, 1000)
+            stream.options = {"bf": "0", "crf": "0"}
+            def mux(packets):
+                for packet in packets:
+                    packet.duration = durations[pts.index(packet.pts)]
+                    container.mux(packet)
+            for i, stamp in enumerate(pts):
+                pixels = np.full((95, 127, 3), i * 30, np.uint8)
+                frame = av.VideoFrame.from_ndarray(pixels, format="bgr24")
+                frame.pts = stamp
+                frame.time_base = Fraction(1, 1000)
+                mux(stream.encode(frame))
+            mux(stream.encode(None))
+        mask = np.zeros((95, 127), np.uint8)
+        mask[25:30, 28:32] = 255
+        clean(source, output, mask)
+        self.assertEqual(probe_size(output), (127, 95))
+        with av.open(str(output)) as container:
+            stream = container.streams.video[0]
+            self.assertEqual(stream.format.name, "yuv444p")
+            packets = [pkt for pkt in container.demux(stream) if pkt.pts is not None]
+            self.assertEqual([pkt.pts * pkt.time_base * 1000 for pkt in packets], pts)
+            self.assertEqual(packets[-1].duration * packets[-1].time_base * 1000, durations[-1])
+
+    def test_hdr_preview_and_export_retain_highlights_and_tag_sdr(self):
+        installed = subprocess.check_output(["ffmpeg", "-hide_banner", "-filters"]).split()
+        if not {b"zscale", b"tonemap"} <= set(installed):
+            self.skipTest("HDR tests require FFmpeg with zscale and tonemap")
+        mask = np.zeros((95, 127), np.uint8)
+        mask[8:16, 5:17] = 255
+        previews = []
+        for transfer in ("smpte2084", "arib-std-b67"):
+            with self.subTest(transfer=transfer):
+                source = self.directory / f"{transfer}.mkv"
+                output = self.directory / f"{transfer}-sdr.mp4"
+                ramp = ("nullsrc=s=127x95:r=24,format=yuv444p10le,"
+                        "geq=lum='64+875*X/W':cb=512:cr='if(gt(Y,70),600,512)',"
+                        f"setparams=range=limited:color_primaries=bt2020:color_trc={transfer}:colorspace=bt2020nc")
+                subprocess.run([
+                    "ffmpeg", "-v", "error", "-f", "lavfi", "-i", ramp, "-frames:v", "4", "-c:v", "ffv1",
+                    "-color_primaries", "bt2020", "-color_trc", transfer, "-colorspace", "bt2020nc", str(source),
+                ], check=True)
+                frame = frame_at(source, 0)
+                previews.append(frame)
+                profile = frame[45, [0, 32, 64, 96, 112, 123], 1].astype(int)
+                self.assertLess(profile[0], 4)
+                self.assertTrue(np.all(np.diff(profile) >= 3), profile)
+                self.assertGreater(profile[-1], 225)
+                blue, green, red = map(int, frame[80, 64])
+                self.assertGreater(red, max(blue, green) + 20)
+                clean(source, output, mask)
+                video = streams(output)[0]
+                self.assertEqual(tuple(video[k] for k in ("color_transfer", "color_primaries", "color_space")),
+                                 ("bt709", "bt709", "bt709"))
+                self.assertEqual((video["width"], video["height"], video["nb_frames"]), (127, 95, "4"))
+                self.assertEqual(Fraction(video["avg_frame_rate"]), Fraction(24))
+                self.assertLess(mean_error(frame_at(output, 0)[mask == 0], frame[mask == 0]), 3)
+        # The same code values describe different luminance under PQ and HLG.
+        self.assertGreater(mean_error(*previews), 5)
+
+    def test_missing_tonemap_filter_reports_hdr_dependency(self):
+        from replay_clean.engine import _decode_args
+        with mock.patch("replay_clean.engine._run", return_value=b"zscale"):
+            with self.assertRaisesRegex(RuntimeError, "zscale and tonemap"):
+                _decode_args(self.source, {"color_transfer": "smpte2084"})
+
+    def test_rotated_capture_uses_upright_masks_and_arbitrary_rate(self):
+        base = self.directory / "landscape.mp4"
+        rotated = self.directory / "display-rotation.mp4"
+        output = self.directory / "upright.mp4"
+        rate = Fraction(123, 7)
+        subprocess.run([
+            "ffmpeg", "-v", "error", "-i", str(self.source), "-an", "-vf", f"fps={rate}",
+            "-c:v", "libx264", str(base),
+        ], check=True)
+        subprocess.run([
+            "ffmpeg", "-v", "error", "-i", str(base), "-c", "copy",
+            "-metadata:s:v:0", "rotate=90", str(rotated),
+        ], check=True)
+        # FFmpeg 6+ moved rotation from metadata to display side data.
+        if probe_size(rotated) == (WIDTH, HEIGHT):
+            subprocess.run([
+                "ffmpeg", "-v", "error", "-y", "-display_rotation", "90", "-i", str(base),
+                "-c", "copy", str(rotated),
+            ], check=True)
+        self.assertEqual(probe_size(rotated), (HEIGHT, WIDTH))
+        preview = frame_at(rotated, 0)
+        self.assertLess(mean_error(preview, np.rot90(frame_at(base, 0))), 1)
+        upright_mask = np.ascontiguousarray(np.rot90(self.mask))
+        clean(rotated, output, upright_mask)
+        self.assertEqual(probe_size(output), (HEIGHT, WIDTH))
+        self.assertEqual(Fraction(streams(output)[0]["avg_frame_rate"]), rate)
+        self.assertLess(mean_error(frame_at(output, 0)[upright_mask == 0],
+                                   preview[upright_mask == 0]), 5)
 
     def test_mask_with_wrong_dimensions_fails_without_output(self):
         output = self.directory / "bad-mask.mp4"

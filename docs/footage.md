@@ -26,3 +26,13 @@ The WebM inspected here has SHA-256 `fbbc39cfba17abc5869a70f1509c992bfc007d2c10e
 ## Capturing a new POV
 
 Choose a first-person player, set playback to 1×, turn off replay outlines, collapse the timeline and record the screen. Keeping the ordinary HUD gives clips their player-POV look. For a clean second pass of the same shot, the PC setting to hide the in-game interface also hides the “Show Replay UI” and “Show Cursor” hints as of patch 11.07. The replay is reconstructed from the server's view, so a screen recording of the original match can differ in timing, map information and effects. [Riot's replay guide](https://playvalorant.com/en-us/news/dev/replays-everything-you-need-to-know/) · [Patch 11.07](https://playvalorant.com/en-us/news/game-updates/valorant-patch-notes-11-07/).
+
+## Accuracy check on degraded recordings
+
+For a known-answer test, we hid a visible patch next to the original player card in the five-second Lotus clip and compared the repair with the original decoded pixels. The test uses the rectangle `[205, 755, 70, 70]` at 1920 × 1080 and scales it with the clip. Each row compares the same decoded frames before and after the update. Errors are mean absolute differences per color channel on the 0–255 scale. The real UI has no clean reference.
+
+| H.264 input | Previous repair (8422239) | Updated repair |
+| --- | ---: | ---: |
+| 360p, 15 fps, CRF 36 | 5.30 | 3.41 |
+| 720p, 30 fps, CRF 30 | 3.39 | 3.20 |
+| 1080p, 60 fps, CRF 16 | 4.55 | 3.97 |

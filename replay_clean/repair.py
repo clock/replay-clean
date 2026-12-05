@@ -34,11 +34,51 @@ def _harmonic_fill(image, holes):
     return np.clip(np.rint(estimate), 0, 255).astype(np.uint8)
 
 
+def _boundary_angles(gray, holes, span):
+    """Estimate edge tangents immediately outside the damaged area.
+
+    Short, compressed lines often disappear from the Hough detector. Pool
+    gradients instead, giving the most weight to edges close to the hole.
+    """
+    distance = cv2.distanceTransform((~holes).astype(np.uint8), cv2.DIST_L2, 3)
+    ring = (distance >= 3) & (distance <= np.clip(span / 2, 7, 32))
+    dx = cv2.Sobel(gray, cv2.CV_32F, 1, 0)[ring]
+    dy = cv2.Sobel(gray, cv2.CV_32F, 0, 1)[ring]
+    bins = np.rint(np.degrees(np.arctan2(dy, dx)) + 90).astype(int) % 180
+    magnitude = np.minimum(np.hypot(dx, dy), 150)
+    votes = np.bincount(bins, weights=magnitude**2 / (distance[ring] + 4), minlength=180)
+    peaks = sum(np.roll(votes, offset) for offset in range(-4, 5))
+    for _ in range(2):
+        peak = int(np.argmax(peaks))
+        if peaks[peak] < 500:
+            break
+        offsets = np.arange(-4, 5)
+        angle = peak + np.average(offsets, weights=votes[(peak + offsets) % 180])
+        yield angle % 180
+        peaks[(peak + np.arange(-10, 11)) % 180] = 0
+
+
 def _structural_fill(image, holes):
     """Carry a straight surface boundary across a hole when both ends agree."""
     spatial = _harmonic_fill(image, holes)
     x, y, w, h = cv2.boundingRect(holes.astype(np.uint8))
-    if min(w, h) < 8 or max(w, h) < 28 or image.shape[0]**2 + image.shape[1]**2 > 1_400_000:
+    if min(w, h) < 5 or max(w, h) < 12:
+        return spatial
+    # Bound the rotated work arrays for wide bars and large captures. Pool
+    # only visible samples so opaque overlay colors cannot leak into a prior.
+    height, width = image.shape[:2]
+    scale = 960 / np.hypot(width, height)
+    if scale < .8:
+        size = (max(1, round(width*scale)), max(1, round(height*scale)))
+        known = (~holes).astype(np.float32)
+        coverage = cv2.resize(known, size, interpolation=cv2.INTER_AREA)
+        pooled = cv2.resize(image * known[:, :, None], size, interpolation=cv2.INTER_AREA)
+        reduced = np.rint(pooled / np.maximum(.001, coverage[:, :, None])).clip(0, 255).astype(np.uint8)
+        estimate = _structural_fill(reduced, coverage < .99)
+        expanded = cv2.resize(estimate, (width, height), interpolation=cv2.INTER_LINEAR)
+        distance = cv2.distanceTransform(holes.astype(np.uint8), cv2.DIST_L2, 3)
+        weight = np.minimum(1, distance[holes] * scale / 3)[:, None]
+        spatial[holes] = np.rint(spatial[holes] + weight * (expanded[holes].astype(np.float32) - spatial[holes]))
         return spatial
     gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
     edges = cv2.Canny(gray, 22, 65)
@@ -46,7 +86,7 @@ def _structural_fill(image, holes):
     edges *= known
     lines = cv2.HoughLinesP(edges, 1, np.pi / 360, 14, minLineLength=17, maxLineGap=4)
     if lines is None:
-        return spatial
+        lines = np.empty((0, 4), np.int32)
     center = np.array([x + w / 2, y + h / 2])
     candidates = []
     for x1, y1, x2, y2 in lines.reshape(-1, 4):
@@ -62,7 +102,10 @@ def _structural_fill(image, holes):
             if len(angles) == 3:
                 break
 
-    height, width = gray.shape
+    for angle in _boundary_angles(gray, holes, max(w, h)):
+        if all(min(abs(angle-a), 180-abs(angle-a)) > 3 for a in angles):
+            angles.append(angle)
+
     best_score = np.inf
     for angle in angles:
         # Rotate the estimated structure onto scan lines. For every missing
@@ -176,7 +219,7 @@ class _Region:
             residual = cv2.boxFilter((np.minimum(err, 72) * valid).astype(np.float32), -1, self.kernel)
             cost = residual / np.maximum(evidence, .001)
             score = cost + .065 * age
-            take = exposed & (evidence > .075) & (cost < 17) & (score < best)
+            take = exposed & (evidence > .16) & (cost < 6) & (score < best)
             np.copyto(result, pixels, where=take[:, :, None])
             best[take] = score[take]
         remaining = self.target & ~np.isfinite(best)
@@ -191,9 +234,11 @@ class _Region:
 class TemporalRepair:
     # The nearest donors help quick pans. Wider baselines reveal more of
     # large panels during slow camera motion. Packet order is never changed.
-    _ages = (1, 3, 6, 10, 16, 24, 36)
-
-    def __init__(self, mask):
+    def __init__(self, mask, *, fps=60):
+        # Always use the adjacent frame. Scale wider baselines by time so
+        # 120/240 fps captures can reach pixels seen farther back in the pan.
+        factor = np.clip(float(fps) / 60, .25, 4)
+        self.ages = sorted({1, *(max(1, round(age * factor)) for age in (3, 6, 10, 16, 24, 36))})
         selection = (mask != 0).astype(np.uint8) * 255
         height, width = selection.shape
         self.regions = []
@@ -212,10 +257,10 @@ class TemporalRepair:
         # BGR + gray are cached for each context crop. Future frames must
         # also retain their intact image for export. Budget each queue separately.
         patch_bytes = max(1, sum(region.selection.size * 4 for region in self.regions))
-        self.history_limit = min(max(self._ages), max(1, (160 << 20) // patch_bytes))
+        self.history_limit = min(max(self.ages), max(1, (160 << 20) // patch_bytes))
         self.history = deque(maxlen=self.history_limit)
         frame_bytes = height * width * 3 + patch_bytes
-        self.lookahead = min(24, max(1, (160 << 20) // frame_bytes))
+        self.lookahead = min(max(1, round(24 * factor)), max(1, (160 << 20) // frame_bytes))
 
     def _sample(self, frame, previous):
         return [region.sample(frame, previous[i] if previous else None)
@@ -225,7 +270,7 @@ class TemporalRepair:
         result = frame.copy()
         for i, region in enumerate(self.regions):
             donors = []
-            for age in self._ages:
+            for age in self.ages:
                 if age <= len(history):
                     donors.append((age, history[-age][i]))
                 if age <= len(future):

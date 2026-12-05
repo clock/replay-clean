@@ -1,11 +1,12 @@
 """Undo measured translucent replay layers before repairing their opaque details."""
 
 import json
-import math
 from pathlib import Path
 
 import cv2
 import numpy as np
+
+from .layout import load_regions
 
 
 def _calibration(name, contours):
@@ -58,44 +59,61 @@ def _calibration(name, contours):
     return luma_gain, chroma_gain, offset, holes
 
 
+def _project_layer(layer, region):
+    """Resample only the visible part, keeping the control's uncropped coordinates."""
+    x, y, w, h = region.rect
+    left, top, width, height = region.visible
+    if w * h <= 4 * max(layer.size, width * height):
+        resized = cv2.resize(layer, (w, h), interpolation=cv2.INTER_AREA)
+        return resized[top-y:top-y+height, left-x:left-x+width]
+    # Reduce the calibration first to retain thin strokes when downsampling.
+    # Coordinates for an oversized cropped viewport never allocate offscreen pixels.
+    reduced = cv2.resize(layer, (min(w, layer.shape[1]), min(h, layer.shape[0])),
+                         interpolation=cv2.INTER_AREA)
+    xs = (np.arange(width, dtype=np.float64) + (left - x) + .5) * reduced.shape[1] / w - .5
+    ys = (np.arange(height, dtype=np.float64) + (top - y) + .5) * reduced.shape[0] / h - .5
+    xx, yy = np.meshgrid(xs.astype(np.float32), ys.astype(np.float32))
+    return cv2.remap(reduced, xx, yy, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+
+
 class OverlayMatte:
     def __init__(self, mask, layers):
         self.mask = mask
         self.layers = layers
 
     @classmethod
-    def from_preset(cls, path, size, mask):
-        with Path(path).open(encoding="utf-8") as stream:
-            spec = json.load(stream)
-        if not any("matte" in region for region in spec["regions"]):
+    def from_preset(cls, path, size, mask, layout="auto", viewport=None):
+        return cls.from_regions(load_regions(path, size, layout, viewport), size, mask)
+
+    @classmethod
+    def from_regions(cls, regions, size, mask):
+        if not any(region.matte for region in regions):
             return cls(mask, [])
         contours = json.loads(Path(__file__).with_name("mattes.json").read_text(encoding="utf-8"))
         width, height = size
-        rw, rh = spec["reference_size"]
         residual = np.zeros_like(mask)
         layers = []
-        for region in spec["regions"]:
-            x, y, w, h = region["rect"]
-            x1, y1 = x * width // rw, y * height // rh
-            x2, y2 = math.ceil((x + w) * width / rw), math.ceil((y + h) * height / rh)
+        for region in regions:
+            x1, y1, w, h = region.visible
+            x2, y2 = x1 + w, y1 + h
             roi = np.s_[y1:y2, x1:x2]
-            if "matte" not in region:
+            if region.matte is None:
                 residual[roi] = 255
                 continue
-            gain, chroma, offset, holes = _calibration(region["matte"], contours)
-            shape = (x2 - x1, y2 - y1)
-            gain, chroma, offset = (cv2.resize(a, shape, interpolation=cv2.INTER_AREA)
-                                    for a in (gain, chroma, offset))
-            holes = cv2.resize(holes, shape, interpolation=cv2.INTER_AREA) > 0
+            gain, chroma, offset, holes = _calibration(region.matte, contours)
+            if region.matte == "lotus-prompt":
+                # The source reference for this calibration is 274 × 94.
+                known = np.float32(holes == 0)
+                known[:, :83] = 0
+                known[28:62, 89:260] = 0
+            else:
+                known = np.float32((gain > .998) & (holes == 0))
+            gain, chroma, offset, holes, known = (
+                _project_layer(a, region) for a in (gain, chroma, offset, holes, known)
+            )
+            holes = holes > 0
             residual[roi][holes] = 255
-            # Use neighbouring pixels to estimate colour drift on flat walls.
-            # Keep the key, font and chat field out of that estimate.
-            known = np.float32((gain > .998) & ~holes)
-            if region["matte"] == "lotus-prompt":
-                known = np.float32(~holes)
-                known[:, :round(shape[0] * 83 / 274)] = 0
-                known[round(shape[1] * 28 / 94):round(shape[1] * 62 / 94),
-                      round(shape[0] * 89 / 274):round(shape[0] * 260 / 274)] = 0
+            shape = (w, h)
             margin = max(6, round(width / 90))
             outer = np.s_[max(0, y1 - margin):min(height, y2 + margin),
                           max(0, x1 - margin):min(width, x2 + margin)]

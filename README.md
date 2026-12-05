@@ -22,13 +22,26 @@ replay-clean clean replay.mp4 cleaned.mp4 --mask replay-mask.json
 
 For the common collapsed English PC layout, try `--mask presets/lotus-prompt.json`. For the open playback bar, try `--mask presets/lotus-toolbar.json`.
 
-The pink areas show the regions the cleaner can modify. The Lotus presets correct the transparency of the empty English chat box, and the collapsed preset also corrects the replay prompt. This keeps lines and texture visible through the original panels. Use `--plain-mask` when the controls have a different style or the chat box contains messages. Check the selection around weapon and ability icons before rendering. Each mask applies to the full clip. Trim sections into separate clips when the controls open, close or move. Presets scale to the same aspect ratio. Cropping, letterboxing, language and HUD scaling can change the positions.
+The pink areas show the regions the cleaner can modify. The Lotus presets correct the transparency of the empty English chat box, and the collapsed preset also corrects the replay prompt. This keeps lines and texture visible through the original panels. Use `--plain-mask` when the controls have a different style or the chat box contains messages. Check the selection around weapon and ability icons before rendering. Each mask applies to the full clip. Trim sections into separate clips when the controls open, close or move. Presets scale to the video. With calibrated English controls, Replay Clean checks several frames for consistent glyph edges and corrects small position offsets when the match is clear. The mask editor is useful when a different language, HUD scale or game layout moves the controls.
+
+## Fitting a recording
+
+Start with the default layout. Replay Clean accounts for display rotation and non-square pixels, and checks for centered black bars when the mask and capture have different shapes. If the bars give no answer, the calibrated Lotus presets can use matching controls to distinguish a stretched, fitted or center-cropped layout. An ambiguous match calls for one of the explicit options below. The preview shows where the mask lands on the actual video. To specify the framing yourself, use the same option for both `preview` and `clean`.
+
+| Recording | Option |
+| --- | --- |
+| Entire game centered, with bars above/below or on either side | `--layout fit` |
+| Game stretched to fill the video | `--layout stretch` |
+| Game enlarged to fill the video and cropped around its center | `--layout cover` |
+| Game inside a stream layout or cropped off-center | `--viewport X,Y,W,H` |
+
+A viewport describes the **full game picture** in decoded pixels. For example, `--viewport=160,90,1280,720` places a 1280 × 720 game window at (160, 90). Negative origins describe cropping. If the game itself rearranged its HUD for ultrawide, draw boxes on that capture.
 
 ## Choose a repair method
 
-**Single recording.** The default mode tracks scenery around each opaque region and looks both before and after the current frame for an unobstructed view. Where motion reveals too little, it uses edge direction and spatial inpainting. This works best on small prompts. A large open toolbar over a moving weapon can leave a visible smear.
+**Single recording.** The default mode tracks scenery around each opaque region and looks both before and after the current frame for an unobstructed view. It adjusts frame spacing to the capture rate, checks alignment at the edge of each hole, and follows nearby scene lines when motion reveals too little. This works best on small prompts. A large open toolbar over a moving weapon can leave a visible smear.
 
-**AI inpainting.** For an existing recording with a larger overlay, try LaMa. This mode uses a local neural network to synthesize missing texture. It runs on the CPU and can flicker when it makes different guesses on consecutive frames. Try it on a short trim first. Nearby controls share a local crop. Long bars use overlapping tiles so the weapon and floor retain more detail. Motion alignment stabilizes predictions where neighboring frames agree. The download command fetches a pinned 208 MB ONNX model and verifies its SHA-256. [Model card and license](https://huggingface.co/Carve/LaMa-ONNX)
+**AI inpainting.** For an existing recording with a larger overlay, try LaMa. This mode uses a local neural network to synthesize missing texture. It runs on the CPU and can flicker when it makes different guesses on consecutive frames. Try it on a short trim first. Nearby controls share a local crop. Long bars use overlapping tiles so the weapon and floor retain more detail. Motion alignment stabilizes predictions where neighboring frames agree. Held frames reuse the same repair when their surrounding picture is identical. The download command fetches a pinned 208 MB ONNX model and verifies its SHA-256. [Model card and license](https://huggingface.co/Carve/LaMa-ONNX)
 
 ```sh
 python -m pip install ".[ai]"
@@ -48,7 +61,11 @@ replay-clean clean hud-on.mp4 cleaned.mp4 --mask replay-mask.json --plate hud-hi
 
 See the [reference footage and measured layouts](docs/footage.md) for clip timestamps, sources and preset details. The code is distributed under the [MIT license](LICENSE). Game footage and model weights are separate works.
 
-Use constant-frame-rate SDR footage with even dimensions and an output filename that is free. The exporter preserves fractional frame rates, encodes audio to AAC and checks timing before rendering. It supports screen recordings readable by FFmpeg. The mask editor uses your browser’s video codecs, so H.264 MP4 is the easiest input for both.
+The exporter accepts FFmpeg-readable SDR recordings, including 10-bit inputs. Tagged PQ and HLG captures are tone-mapped to BT.709 SDR for preview, cleanup and export. HDR input needs an FFmpeg build with the CPU `zscale` and `tonemap` filters. It uses source timestamps for variable-rate recordings, including dropped-frame gaps and long final holds. Integer and fractional constant frame rates are supported. A clean plate needs matching displayed frame times as well as dimensions.
+
+Output keeps the source frame dimensions. Even-sized clips use H.264 4:2:0. Odd-sized clips use H.264 4:4:4, which can require a software player. AAC and ALAC audio are copied. Other audio is encoded as AAC. The browser editor depends on the codecs available in your browser. Use a new output filename for each export.
+
+Short end-to-end checks include 320 × 180 at 12 fps, heavily compressed 854 × 480 at 24000/1001 fps, a variable-rate 853 × 481 recording, vertical and ultrawide canvases, and 3840 × 2160 at 120 fps. These are tested examples. The cleaner runs on CPU.
 
 ## Development
 

@@ -1,5 +1,5 @@
 import argparse
-import json
+from functools import lru_cache
 import math
 import sys
 import webbrowser
@@ -9,37 +9,59 @@ import cv2
 import numpy as np
 
 from . import engine
+from .layout import AmbiguousLayout, NoVisibleRegions, load_regions, rasterize
 from .weights import download_model
 
 
-def region_mask(path, size):
-    with path.open(encoding="utf-8") as stream:
-        data = json.load(stream)
-    if not isinstance(data, dict):
-        raise ValueError("Expected a JSON mask object.")
-    reference = data.get("reference_size")
-    if not isinstance(reference, list) or len(reference) != 2 or not all(
-        type(n) is int and n > 0 for n in reference
-    ):
-        raise ValueError("reference_size must contain two positive integers.")
-    width, height = size
-    rw, rh = reference
-    if rw * height != rh * width:
-        raise ValueError("Mask aspect ratio differs from this video. Draw a mask in the editor.")
-    regions = data.get("regions")
-    if not isinstance(regions, list) or not regions:
-        raise ValueError("Add at least one region to the mask.")
-    mask = np.zeros((height, width), np.uint8)
-    for index, region in enumerate(regions, 1):
-        rect = region.get("rect") if isinstance(region, dict) else None
-        if not isinstance(rect, list) or len(rect) != 4 or not all(type(n) is int for n in rect):
-            raise ValueError(f"Region {index} needs four integer coordinates.")
-        x, y, w, h = rect
-        if min(x, y) < 0 or min(w, h) < 1 or x + w > rw or y + h > rh:
-            raise ValueError(f"Region {index} is empty or outside the reference frame.")
-        mask[y * height // rh : math.ceil((y + h) * height / rh),
-             x * width // rw : math.ceil((x + w) * width / rw)] = 255
-    return mask
+def region_mask(path, size, layout="auto", viewport=None):
+    return rasterize(load_regions(path, size, layout, viewport), size)
+
+
+def _viewport_arg(value):
+    try:
+        rect = tuple(map(int, value.split(",")))
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("Use integer X,Y,W,H, for example 100,60,1280,720.") from exc
+    if len(rect) != 4 or min(rect[2:]) <= 0:
+        raise argparse.ArgumentTypeError("Viewport needs X,Y,W,H with positive width and height.")
+    return rect
+
+
+def _video_regions(args, size, pixel_aspect):
+    # Decode only when auto-detecting bars or locating calibrated controls.
+    @lru_cache(maxsize=3)
+    def sample(seconds):
+        return engine.frame_at(args.source, seconds)
+
+    def frames():
+        for pos in (0, .75, 2):
+            try:
+                frame = sample(pos)
+            except ValueError:
+                if not pos:
+                    raise
+                break  # Short recording
+            yield frame
+
+    try:
+        regions = load_regions(args.mask, size, args.layout, args.viewport, frames(), pixel_aspect)
+    except AmbiguousLayout:
+        if args.plain_mask:
+            raise
+        from .alignment import select_layout
+        candidates = []
+        for layout in ("fit", "stretch", "cover"):
+            try:
+                candidates.append(load_regions(args.mask, size, layout, pixel_aspect=pixel_aspect))
+            except NoVisibleRegions:
+                continue
+        regions = select_layout(candidates, size, frames())
+        if regions is None:
+            raise
+    if not args.plain_mask and any(r.matte for r in regions):
+        from .alignment import refine_regions
+        regions = refine_regions(regions, size, frames())
+    return regions
 
 
 def main(argv=None):
@@ -54,11 +76,16 @@ def main(argv=None):
         sub.add_argument("source", type=Path)
         sub.add_argument("output", type=Path)
         sub.add_argument("--mask", type=Path, required=True)
+        mapping = sub.add_mutually_exclusive_group()
+        mapping.add_argument("--layout", choices=("auto", "fit", "stretch", "cover"), default="auto",
+                             help="How the mask reference frame fits the video (default: auto)")
+        mapping.add_argument("--viewport", type=_viewport_arg, metavar="X,Y,W,H",
+                             help="Uncropped game rectangle in output pixels, e.g. --viewport=-120,0,1920,1080")
+        sub.add_argument("--plain-mask", action="store_true",
+                         help="Use geometric rectangles when the overlay style differs from the preset")
         if name == "preview":
             sub.add_argument("--at", type=float, default=0, metavar="SECONDS")
         else:
-            sub.add_argument("--plain-mask", action="store_true",
-                             help="Treat all regions as opaque when the overlay style differs from the preset")
             repair = sub.add_mutually_exclusive_group()
             repair.add_argument("--model", type=Path, help="Local LaMa ONNX weights for neural inpainting")
             repair.add_argument("--plate", type=Path, help="Frame-aligned capture with viewer UI hidden")
@@ -73,13 +100,14 @@ def main(argv=None):
             print(page.as_uri())
             webbrowser.open(page.as_uri())
             return 0
-        size = engine.probe_size(args.source)
-        mask = region_mask(args.mask, size)
+        size, pixel_aspect = engine.probe_geometry(args.source)
+        regions = _video_regions(args, size, pixel_aspect)
+        mask = rasterize(regions, size)
         if args.command == "clean":
             matte = None
             if args.plate is None and not args.plain_mask:
                 from .matte import OverlayMatte
-                matte = OverlayMatte.from_preset(args.mask, size, mask)
+                matte = OverlayMatte.from_regions(regions, size, mask)
             engine.clean(args.source, args.output, mask, plate=args.plate, model=args.model, matte=matte)
         else:
             if args.output.suffix.lower() != ".png":

@@ -82,3 +82,48 @@ class MotionTest(unittest.TestCase):
         fixed = TemporalRepair(mask).apply(recording)
         error = np.abs(fixed[mask != 0].astype(float) - scene[mask != 0]).mean()
         self.assertLess(error, 6)
+
+    def test_high_fps_pan_finds_visible_texture_farther_ahead(self):
+        rng = np.random.default_rng(254)
+        texture = cv2.GaussianBlur(rng.integers(0, 255, (64, 220, 3), np.uint8), (3, 3), .8)
+        mask = np.zeros((64, 140), np.uint8)
+        mask[22:43, 60:80] = 255
+        selected = mask > 0
+
+        def captured():
+            for i in range(102):
+                shift = i // 4
+                frame = texture[:, shift:shift+140].copy()
+                frame[selected] = 255
+                yield frame
+
+        repaired = next(TemporalRepair(mask, fps=240).sequence(captured()))
+        truth = texture[:, :140]
+        error = np.abs(repaired[selected].astype(float) - truth[selected]).mean()
+        self.assertLess(error, 12)
+        np.testing.assert_array_equal(repaired[~selected], truth[~selected])
+
+    def test_wide_bar_uses_visible_ends_of_a_diagonal_line(self):
+        height, width = 240, 1800
+        scene = np.full((height, width, 3), 162, np.uint8)
+        cv2.line(scene, (0, 225), (1799, 20), (20, 20, 20), 7, cv2.LINE_AA)
+        mask = np.zeros((height, width), np.uint8)
+        mask[110:139, 120:1680] = 255
+        recording = scene.copy()
+        recording[mask > 0] = (230, 40, 200)
+        restored = TemporalRepair(mask, fps=48).apply(recording)
+        line = (mask > 0) & (scene[:, :, 0] < 50)
+        self.assertGreater(line.sum(), 1000)
+        self.assertLess(np.abs(restored[line].astype(float) - scene[line]).mean(), 45)
+        np.testing.assert_array_equal(restored[mask == 0], scene[mask == 0])
+
+    def test_small_odd_canvas(self):
+        frame = np.full((7, 11, 3), (31, 76, 87), np.uint8)
+        mask = np.zeros((7, 11), np.uint8)
+        mask[2:4, 3:5] = 255
+        damaged = frame.copy()
+        damaged[mask > 0] = 255
+        restored = list(TemporalRepair(mask, fps=1).sequence([damaged] * 3))
+        self.assertEqual(len(restored), 3)
+        for result in restored:
+            np.testing.assert_array_equal(result, frame)

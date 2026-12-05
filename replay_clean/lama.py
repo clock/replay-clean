@@ -149,19 +149,25 @@ class LamaRepair:
                 or not self._matches(outputs[0], 3)):
             raise ValueError("Expected Carve's 512 x 512 lama_fp32.onnx model.")
 
-        self.selected = mask > 0
-        if not self.selected.any():
+        self.indices = np.flatnonzero(mask)
+        if not self.indices.size:
             raise ValueError("LaMa needs at least one masked pixel.")
         patches = _patches(mask)
         self.pages = []
-        self.weight = np.zeros(mask.shape, np.float32)
+        # Keep blend accumulators only for selected pixels. Most of a 4K/8K
+        # replay frame is unrelated to the UI and never enters the model.
+        self.weight = np.zeros(self.indices.size, np.float32)
         for placements in _pack(patches):
             first = placements[0][0]
             page_mask = cv2.copyMakeBorder(first.model_mask, 0, 512-first.size[1], 0, 512-first.size[0],
                                            cv2.BORDER_REFLECT_101)
             for patch, slot in placements:
                 page_mask[slot] = patch.model_mask
-                self.weight[patch.area] += patch.weight
+                y, x = np.nonzero(patch.selected)
+                rows, columns = patch.area
+                flat = (rows.start + y) * mask.shape[1] + columns.start + x
+                patch.indices = np.searchsorted(self.indices, flat)
+                self.weight[patch.indices] += patch.weight[patch.selected]
             self.pages.append((placements, page_mask[None, None]))
 
         # Blend once per connected group, after overlapping predictions agree.
@@ -174,13 +180,25 @@ class LamaRepair:
             x, y, w, h = cv2.boundingRect(contour)
             area = np.s_[y:y+h, x:x+w]
             self.history.append(_History(area, mask))
+        self.last_context = []
+        self.last_pixels = None
 
     @staticmethod
     def _matches(node, channels):
         return node.type == "tensor(float)" and node.shape[1:] == [channels, 512, 512]
 
     def apply(self, frame):
-        total = np.zeros(frame.shape, np.float32)
+        result = frame.copy()
+        output = result.reshape(-1, 3)
+        # Screen recorders can repeat displayed frames at higher capture rates.
+        # A held frame should reuse exactly the last repair, including its texture.
+        if self.last_pixels is not None and all(
+            np.array_equal(frame[region.area], previous)
+            for region, previous in zip(self.history, self.last_context)
+        ):
+            output[self.indices] = self.last_pixels
+            return result
+        total = np.zeros((len(self.indices), 3), np.float32)
         for placements, model_mask in self.pages:
             # Extend the first patch into spare space. A black surround would
             # supply spurious edges when inpainting a mask at the image border.
@@ -197,10 +215,12 @@ class LamaRepair:
             prediction = prediction[0, ::-1].transpose(1, 2, 0)
             for patch, slot in placements:
                 filled = cv2.resize(prediction[slot], patch.original, interpolation=cv2.INTER_LINEAR)
-                total[patch.area] += patch.correct(filled, frame) * patch.weight[:, :, None]
+                corrected = patch.correct(filled, frame)[patch.selected]
+                total[patch.indices] += corrected * patch.weight[patch.selected, None]
 
-        result = frame.copy()
-        result[self.selected] = np.clip(total[self.selected] / self.weight[self.selected, None], 0, 255).astype(np.uint8)
+        output[self.indices] = np.clip(total / self.weight[:, None], 0, 255).astype(np.uint8)
         for history in self.history:
             result[history.area] = history.blend(result[history.area])
+        self.last_context = [frame[region.area].copy() for region in self.history]
+        self.last_pixels = output[self.indices]
         return result

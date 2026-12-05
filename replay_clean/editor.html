@@ -4,14 +4,20 @@
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Replay Clean · Mask editor</title>
 <style>
-*{box-sizing:border-box}body{margin:0;background:#121518;color:#edf1f3;font:16px/1.5 "Inter",system-ui,sans-serif}main{max-width:1120px;margin:32px auto;padding:0 20px}header,.tools{display:flex;align-items:center;gap:12px;flex-wrap:wrap}header{justify-content:space-between}h1{font-size:1.65rem;letter-spacing:-.05em}p{color:#c0c9cd}button,.file{font:inherit;color:inherit;background:#232a30;padding:7px 14px;border:1px solid #526069;border-radius:5px;cursor:pointer}button:disabled{opacity:.45;cursor:default}.primary{background:#a6edd2;color:#0a2720;border-color:#a6edd2;font-weight:650}.file:focus-within{outline:2px solid white}.file input{width:1px;height:1px;overflow:hidden;position:absolute;opacity:0}.stage{position:relative;line-height:0;background:#080a0c;margin-top:16px}[hidden]{display:none!important}video{width:100%;height:auto}canvas{position:absolute;inset:0;width:100%;height:100%;touch-action:none;cursor:crosshair}input[type=range]{flex:1;min-width:100px;accent-color:#a6edd2}.tools{margin:14px 0}ol{padding-left:32px}li button{padding:2px 8px;margin:3px 8px;font-size:.8rem}output{font-variant-numeric:tabular-nums}
+*{box-sizing:border-box}body{margin:0;background:#121518;color:#edf1f3;font:16px/1.5 "Inter",system-ui,sans-serif}main{max-width:1120px;margin:32px auto;padding:0 20px}header,.tools{display:flex;align-items:center;gap:12px;flex-wrap:wrap}header{justify-content:space-between}h1{font-size:1.65rem;letter-spacing:-.05em}p{color:#c0c9cd}button,.file,select,input[type=text]{font:inherit;color:inherit;background:#232a30;padding:7px 14px;border:1px solid #526069;border-radius:5px;cursor:pointer}button:disabled{opacity:.45;cursor:default}.primary{background:#a6edd2;color:#0a2720;border-color:#a6edd2;font-weight:650}.file:focus-within{outline:2px solid white}.file input{width:1px;height:1px;overflow:hidden;position:absolute;opacity:0}.stage{position:relative;line-height:0;background:#080a0c;margin-top:16px}[hidden]{display:none!important}video{width:100%;height:auto}canvas{position:absolute;inset:0;width:100%;height:100%;touch-action:none;cursor:crosshair}input[type=range]{flex:1;min-width:100px;accent-color:#a6edd2}.tools{margin:14px 0}ol{padding-left:32px}li button{padding:2px 8px;margin:3px 8px;font-size:.8rem}output{font-variant-numeric:tabular-nums}
 </style>
 <main>
 <header><h1>Replay Clean <span style="font-weight:400">/ Mask editor</span></h1><label class="file">Open video<input id="file" type="file" accept="video/*,.mkv"></label></header>
 <p id="status" role="status">Open a local capture. Find a frame with replay controls visible, then drag a box around each control.</p>
 <div id="stage" class="stage" hidden><video id="video" muted playsinline></video><canvas id="canvas" aria-label="Drag to mark an overlay"></canvas></div>
 <div id="timeline" class="tools" hidden><label for="seek">Frame</label><input id="seek" type="range" min="0" max="1" step="0.001" value="0"><output id="time">0.00 s</output></div>
-<div class="tools"><label class="file">Load mask<input id="load" type="file" accept=".json"></label><button class="primary" id="save" disabled>Save mask</button></div>
+<div class="tools">
+<label>Preset layout <select id="layout">
+<option value="match">Match frame shape</option><option value="fit">Fit with centered bars</option>
+<option value="stretch">Stretch to frame</option><option value="cover">Center crop</option>
+<option value="viewport">Custom game viewport</option></select></label>
+<label id="viewportLabel" hidden>Game X,Y,W,H <input id="viewport" type="text" placeholder="100,60,1280,720" size="20"></label>
+<label class="file">Load mask<input id="load" type="file" accept=".json"></label><button class="primary" id="save" disabled>Save mask</button></div>
 <ol id="regions" aria-label="Selected regions"></ol>
 </main>
 <script>
@@ -72,21 +78,54 @@ canvas.onpointerup = e => {
   draft = start = null; update();
 };
 canvas.onpointercancel = () => { draft = start = null; draw(); };
+byId('layout').onchange = () => { byId('viewportLabel').hidden = byId('layout').value !== 'viewport'; };
+function presetViewport(w,h) {
+  const width=canvas.width, height=canvas.height, mode=byId('layout').value;
+  if (mode==='viewport') {
+    const values=byId('viewport').value.split(',').map(v => v.trim());
+    if (values.length!==4 || !values.every(v => /^-?\d+$/.test(v))) throw Error('Enter the game viewport as X,Y,W,H.');
+    const [x,y,vw,vh]=values.map(Number);
+    if (vw<=0 || vh<=0 || x+vw<=0 || y+vh<=0 || x>=width || y>=height) throw Error('The game viewport must intersect the video.');
+    return [x,y,vw,vh];
+  }
+  if (mode==='match' && Math.abs(width*h-height*w)>Math.min(2,Math.min(width,height)/100)*Math.max(w,h))
+    throw Error('Choose how the preset fits this video, then load it again.');
+  if (mode==='stretch' || mode==='match') return [0,0,width,height];
+  const scale=mode==='cover' ? Math.max(width/w,height/h) : Math.min(width/w,height/h);
+  const vw=Math.max(1,Math.round(w*scale)), vh=Math.max(1,Math.round(h*scale));
+  return [Math.floor((width-vw)/2),Math.floor((height-vh)/2),vw,vh];
+}
 byId('load').onchange = async e => {
   const file = e.target.files[0]; e.target.value = ''; if (!file) return;
   try {
     if (byId('stage').hidden) throw Error('Open a video first.');
     const data = JSON.parse(await file.text()), [w,h] = data.reference_size;
-    if (![w,h].every(n => Number.isInteger(n) && n>0) || w*canvas.height !== h*canvas.width)
-      throw Error('Mask and video aspect ratios must match.');
-    regions = data.regions.map(r => {
+    if (![w,h].every(n => Number.isSafeInteger(n) && n>0)) throw Error('Invalid reference size.');
+    const [vx,vy,vw,vh] = presetViewport(w,h);
+    function transform([x,y,a,b]) {
+      return [vx+Math.floor(x*vw/w),vy+Math.floor(y*vh/h),
+              vx+Math.ceil((x+a)*vw/w),vy+Math.ceil((y+b)*vh/h)];
+    }
+    const mapped=[];
+    for (const r of data.regions) {
       const [x,y,a,b] = r.rect;
-      if (r.rect.length!==4 || !r.rect.every(Number.isInteger) || x<0 || y<0 || a<=0 || b<=0 || x+a>w || y+b>h) throw Error('Invalid rectangle.');
-      const s = canvas.width / w, left = Math.floor(x*s), top = Math.floor(y*s);
-      const scaled = {label:String(r.label || 'Overlay'),rect:[left,top,Math.ceil((x+a)*s)-left,Math.ceil((y+b)*s)-top]};
-      if (typeof r.matte === 'string') scaled.matte = r.matte;
-      return scaled;
-    });
+      if (r.rect.length!==4 || !r.rect.every(Number.isSafeInteger) || x<0 || y<0 || a<=0 || b<=0 || x+a>w || y+b>h) throw Error('Invalid rectangle.');
+      const [left,top,right,bottom]=transform(r.rect);
+      const x1=Math.max(0,left), y1=Math.max(0,top), x2=Math.min(canvas.width,right), y2=Math.min(canvas.height,bottom);
+      if (x2<=x1 || y2<=y1) continue;
+      const region={label:String(r.label || 'Overlay'), rect:[x1,y1,x2-x1,y2-y1]};
+      if (typeof r.matte==='string') {
+        region.matte=r.matte;
+        const full=r.matte_rect || r.rect;
+        if (full.length!==4 || !full.every(Number.isSafeInteger) || full[0]>x || full[1]>y || full[0]+full[2]<x+a || full[1]+full[3]<y+b)
+          throw Error('Invalid matte rectangle.');
+        const [l,t,u,v]=transform(full);
+        if (l!==x1 || t!==y1 || u!==x2 || v!==y2) region.matte_rect=[l,t,u-l,v-t];
+      }
+      mapped.push(region);
+    }
+    if (!mapped.length) throw Error('All selected regions are outside the visible picture.');
+    regions=mapped;
     update(); statusLine.textContent = 'Mask loaded. Check the boxes against your capture before saving.';
   } catch (err) { statusLine.textContent = err.message; }
 };
