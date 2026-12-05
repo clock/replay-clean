@@ -12,7 +12,7 @@ Use a fixed-layout preset on a shot with that layout. Trim at a change from expa
 
 ## Reproducible developer preview
 
-Riot's May 2025 developer update includes a pre-release first-person shot at 17.2 seconds in the short WebM preview. It shows a lower-center timeline and player card against a moving wall and weapon. `riot-dev-toolbar.json` was measured on the 1280 × 720 preview. The Riot Games video and creator recordings remain at their respective sources. The public project provides mask coordinates. [Riot's source video](https://cmsassets.rgpub.io/sanity/files/dsfx7636/news_live/0e78f21ca2958bdad056c2cb6b8e65b5c77e4527.webm) · [Developer update](https://www.youtube.com/watch?v=_oYnSaw9A-c).
+Riot's May 2025 developer update includes a pre-release first-person shot at 17.2 seconds in the short WebM preview. It shows a lower-center timeline and player card against a moving wall and weapon. `riot-dev-toolbar.json` was measured on the 1280 × 720 preview. The README shows cropped before-and-after excerpts from this shot and the Lotus recording above. The full recordings are available from their original sources. [Riot's source video](https://cmsassets.rgpub.io/sanity/files/dsfx7636/news_live/0e78f21ca2958bdad056c2cb6b8e65b5c77e4527.webm) · [Developer update](https://www.youtube.com/watch?v=_oYnSaw9A-c).
 
 To reproduce the 48-frame input in a local media directory with curl and FFmpeg, run
 
